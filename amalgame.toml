@@ -5,9 +5,9 @@
 
 [package]
 name              = "amalgame-database-sqlite"
-version           = "0.4.1"
+version           = "0.5.0"
 license           = "Apache-2.0"
-description       = "SQLite 3 binding for Amalgame — vendored amalgamation. v0.4 adds parameter binding (ExecBind / QueryBindAll) and transactions (Begin / Commit / Rollback). v0.4.1: LastError describes the last operation only (empty on success)."
+description       = "SQLite 3 binding for Amalgame — vendored amalgamation. Parameter binding (ExecBind / QueryBindAll), transactions (Begin / Commit / Rollback), and since v0.5 typed result sets: Query() with GetInt / GetFloat / GetBool / GetString / IsNull and column names, same API as the postgresql package."
 authors           = ["Bastien Mouget"]
 required-amalgame = ">=0.8.40"
 schema-version    = 1
@@ -58,6 +58,19 @@ QueryBindAll  = { returns = "AmalgameList*", returns_generic = "List<List<string
 Begin         = { returns = "code_bool" }
 Commit        = { returns = "code_bool" }
 Rollback      = { returns = "code_bool" }
+# v0.5: typed result sets, same names as amalgame-database-postgresql
+# v0.4. Query keeps SQL NULL apart from '' and parses on demand.
+Query         = { returns = "AmalgameSQLiteRows*" }
+RowCount      = { returns = "i64" }
+ColumnCount   = { returns = "i64" }
+ColumnName    = { returns = "code_string" }
+ColumnIndex   = { returns = "i64" }
+IsNull        = { returns = "code_bool" }
+GetString     = { returns = "code_string" }
+GetInt        = { returns = "i64" }
+GetFloat      = { returns = "double" }
+GetBool       = { returns = "code_bool" }
+RowsError     = { returns = "code_string" }
 
 [dependencies]
 # none — SQLite is a leaf in the dep graph

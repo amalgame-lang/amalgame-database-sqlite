@@ -275,6 +275,79 @@ public class Program {
         }
         SQLite.Rollback(db) // clear the outer transaction
 
+        // ── v0.5: typed result sets ───────────────────────
+        SQLite.Exec(db, "CREATE TABLE typed (id INTEGER, name TEXT, score REAL, active INTEGER)")
+        SQLite.Exec(db, "INSERT INTO typed VALUES (9007199254740993, 'Zoé', 2.5, 1), (3, NULL, -0.125, NULL), (2, '', NULL, 0)")
+        let noParams: List<string> = new List<string>()
+        let t = SQLite.Query(db, "SELECT id, name, score, active FROM typed ORDER BY id DESC", noParams)
+        if (SQLite.RowCount(t) == 3 && SQLite.ColumnCount(t) == 4) {
+            Console.WriteLine("[PASS] query shape")
+        } else {
+            Console.WriteLine("[FAIL] query shape: " + SQLite.RowsError(t))
+        }
+        if (SQLite.ColumnName(t, 2) == "score" && SQLite.ColumnIndex(t, "active") == 3
+                && SQLite.ColumnIndex(t, "nope") == -1) {
+            Console.WriteLine("[PASS] column names")
+        } else {
+            Console.WriteLine("[FAIL] column names")
+        }
+        if (SQLite.GetInt(t, 0, 0) == 9007199254740993) {
+            Console.WriteLine("[PASS] getint 64-bit")
+        } else {
+            Console.WriteLine("[FAIL] getint 64-bit: " + String_FromInt(SQLite.GetInt(t, 0, 0)))
+        }
+        if (SQLite.GetString(t, 0, 1) == "Zoé") {
+            Console.WriteLine("[PASS] getstring utf-8")
+        } else {
+            Console.WriteLine("[FAIL] getstring utf-8: " + SQLite.GetString(t, 0, 1))
+        }
+        let sc: float = SQLite.GetFloat(t, 0, 2)
+        let neg: float = SQLite.GetFloat(t, 1, 2)
+        if (sc == 2.5 && neg == -0.125) {
+            Console.WriteLine("[PASS] getfloat")
+        } else {
+            Console.WriteLine("[FAIL] getfloat")
+        }
+        if (SQLite.GetBool(t, 0, 3) && !SQLite.GetBool(t, 2, 3) && SQLite.IsNull(t, 1, 3)) {
+            Console.WriteLine("[PASS] getbool")
+        } else {
+            Console.WriteLine("[FAIL] getbool")
+        }
+        if (SQLite.IsNull(t, 1, 1) && !SQLite.IsNull(t, 2, 1) && SQLite.GetString(t, 2, 1) == ""
+                && SQLite.IsNull(t, 2, 2) && !SQLite.IsNull(t, 0, 0)) {
+            Console.WriteLine("[PASS] isnull vs empty string")
+        } else {
+            Console.WriteLine("[FAIL] isnull vs empty string")
+        }
+        if (SQLite.GetInt(t, 0, 1) == 0 && String_Length(SQLite.RowsError(t)) > 0) {
+            Console.WriteLine("[PASS] getint on text sets RowsError")
+        } else {
+            Console.WriteLine("[FAIL] getint on text sets RowsError")
+        }
+        let oob: string = SQLite.GetString(t, 99, 0)
+        if (oob == "" && !SQLite.IsNull(t, 99, 0)) {
+            Console.WriteLine("[PASS] out of range is safe")
+        } else {
+            Console.WriteLine("[FAIL] out of range is safe")
+        }
+        let qp: List<string> = new List<string>()
+        qp.Add("x'); DROP TABLE typed; --")
+        let inj = SQLite.Query(db, "INSERT INTO typed (id, name) VALUES (4, ?) RETURNING id, name", qp)
+        let cnt = SQLite.Query(db, "SELECT count(*) FROM typed", noParams)
+        if (SQLite.GetInt(inj, 0, 0) == 4 && SQLite.GetString(inj, 0, 1) == "x'); DROP TABLE typed; --"
+                && SQLite.GetInt(cnt, 0, 0) == 4) {
+            Console.WriteLine("[PASS] query returning + injection foiled")
+        } else {
+            Console.WriteLine("[FAIL] query returning + injection foiled: " + SQLite.LastError(db))
+        }
+        let bad = SQLite.Query(db, "SELECT * FROM missing_table", noParams)
+        if (SQLite.RowCount(bad) == 0 && String_Length(SQLite.RowsError(bad)) > 0
+                && String_Length(SQLite.LastError(db)) > 0) {
+            Console.WriteLine("[PASS] query error reported")
+        } else {
+            Console.WriteLine("[FAIL] query error reported")
+        }
+
         // ── Close ─────────────────────────────────────────
 
         SQLite.Close(db)

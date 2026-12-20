@@ -72,6 +72,15 @@ class Program {
 | `SQLite.Begin(db)` | `bool` | Start transaction (v0.4+) |
 | `SQLite.Commit(db)` | `bool` | Commit transaction (v0.4+) |
 | `SQLite.Rollback(db)` | `bool` | Roll back transaction (v0.4+) |
+| `SQLite.Query(db, sql, params)` | `SQLiteRows` | Parameterised statement, typed result set (v0.5+) |
+| `SQLite.RowCount(rows)` / `ColumnCount(rows)` | `int` | Result shape (v0.5+) |
+| `SQLite.ColumnName(rows, col)` / `ColumnIndex(rows, name)` | `string` / `int` | Column names; `ColumnIndex` gives -1 for an unknown name (v0.5+) |
+| `SQLite.IsNull(rows, row, col)` | `bool` | SQL NULL, distinct from `''` (v0.5+) |
+| `SQLite.GetString(rows, row, col)` | `string` | Cell text; `""` for NULL (v0.5+) |
+| `SQLite.GetInt(rows, row, col)` | `int` | 64-bit integer (v0.5+) |
+| `SQLite.GetFloat(rows, row, col)` | `float` | Double precision (v0.5+) |
+| `SQLite.GetBool(rows, row, col)` | `bool` | `1`/`0`, `true`/`false`, `t`/`f` (v0.5+) |
+| `SQLite.RowsError(rows)` | `string` | Query error, or the last accessor error (v0.5+) |
 
 ### Parameter binding (v0.4+)
 
@@ -109,12 +118,37 @@ Each call is a thin wrapper around `BEGIN` / `COMMIT` / `ROLLBACK`.
 Errors surface through `LastError` (e.g. nested `BEGIN` returns
 `"cannot start a transaction within a transaction"`).
 
-## Deferred to v3
+### Typed result sets (v0.5+)
 
-Typed column accessors (`row.AsInt(0)` / `row.AsBytes(2)`),
-prepared-statement reuse for hot-loop scenarios, type-safe
-discriminated-union parameter binding (vs the v0.4 `List<string>`
-shape), BLOB / `?N` named placeholders, `WAL` mode helpers.
+```amalgame
+let q: List<string> = new List<string>()
+q.Add("18")
+let rows = SQLite.Query(db, "SELECT id, name, score, active FROM users WHERE age >= ? ORDER BY id", q)
+if (String_Length(SQLite.RowsError(rows)) > 0) {
+    Console.WriteLine("query failed: " + SQLite.RowsError(rows))
+    return
+}
+for i in 0..SQLite.RowCount(rows) {
+    let id: int      = SQLite.GetInt(rows, i, 0)
+    let name: string = if (SQLite.IsNull(rows, i, 1)) { "(none)" } else { SQLite.GetString(rows, i, 1) }
+    let score: float = SQLite.GetFloat(rows, i, 2)
+    let active: bool = SQLite.GetBool(rows, i, 3)
+}
+```
+
+The API is the same as `amalgame-database-postgresql` v0.4: only the
+placeholder style differs (`?` here, `$1` there). `Query` also works
+for `INSERT … RETURNING`. Accessors never crash: a NULL cell, an
+out-of-range index or a cell that does not parse returns the zero
+value (`0`, `0.0`, `false`, `""`), and the last two set
+`RowsError(rows)`. Use `IsNull` to tell a SQL NULL from a real `0`
+or `''`.
+
+## Not yet supported
+
+Prepared-statement reuse for hot-loop scenarios, typed parameters
+(the binding side is still `List<string>`), BLOB columns, `?N` and
+named placeholders, `WAL` mode helpers.
 
 ## Building
 

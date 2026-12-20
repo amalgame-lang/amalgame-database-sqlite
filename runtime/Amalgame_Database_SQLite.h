@@ -20,9 +20,11 @@
  *
  * v1 surface: open / close, exec (no-result SQL), query (returns
  * a List<List<string>> with column values as text), last-insert-id,
- * row-changes, last-error. Parameter binding via `?` placeholders
- * + a List<string> of values is the next ask (tracked alongside
- * other database vendoring in the roadmap).
+ * row-changes, last-error.
+ * v0.4: parameter binding (`?` placeholders, ExecBind / QueryBindAll)
+ * and transactions (Begin / Commit / Rollback).
+ * v0.5: typed result sets (Query + RowCount / ColumnName / IsNull /
+ * GetString / GetInt / GetFloat / GetBool / RowsError).
  *
  * SQLite handles concurrency internally via threading-mode at
  * compile time; the amalgamation is built with SQLITE_THREADSAFE=1
@@ -37,6 +39,8 @@
 #include "_runtime.h"
 #include "Amalgame_Collections.h"
 #include "Amalgame_Database/sqlite/sqlite3.h"
+#include <errno.h>
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -190,8 +194,8 @@ static inline i64 Amalgame_Database_SQLite_Changes(AmalgameSQLite* db) {
  * text to INTEGER / REAL / NUMERIC per the destination column's
  * declared type, so the same `List<string>` shape works for SELECTs
  * with WHERE on a numeric column, INSERTs into mixed-type rows, etc.
- * A type-safe variant accepting `SqlParam` discriminated values
- * (and exposing bytes / typed-column accessors) is the v3 ask.
+ * Typed column accessors arrived in v0.5 (Query, below); typed
+ * parameters and blobs are still to come.
  *
  * Transactions wrap `BEGIN`, `COMMIT`, `ROLLBACK` through the
  * existing Exec path so the same `db.LastError()` surfaces any
@@ -316,6 +320,184 @@ static inline code_bool Amalgame_Database_SQLite_Commit(AmalgameSQLite* db) {
  * false (with LastError populated) if no transaction is active. */
 static inline code_bool Amalgame_Database_SQLite_Rollback(AmalgameSQLite* db) {
     return Amalgame_Database_SQLite_Exec(db, "ROLLBACK");
+}
+
+/* ────────────────────────────────────────────────────────────────
+ * v0.5 surface — typed result sets. Same API as
+ * amalgame-database-postgresql v0.4, so code moves between the two
+ * drivers with only the placeholder style changing (`?` vs `$1`).
+ *
+ *   let rows = SQLite.Query(db, "SELECT id, name FROM t WHERE id > ?", params)
+ *   for i in 0..SQLite.RowCount(rows) {
+ *       let id: int = SQLite.GetInt(rows, i, 0)
+ *       if (SQLite.IsNull(rows, i, 1)) { ... }
+ *   }
+ *
+ * Query() steps the statement to the end and copies every cell, so
+ * the result outlives the statement. SQL NULL stays apart from ''
+ * (IsNull), column names are kept (ColumnName / ColumnIndex), and
+ * cells are parsed into int / float / bool on demand.
+ *
+ * Accessors never crash: an out-of-range row/column, a NULL cell or
+ * a cell that does not parse gives the zero value (0, 0.0, false,
+ * "") and the last two set RowsError(rows). On a failed query
+ * RowCount is 0 and the error is in LastError(db) and RowsError(rows).
+ * ──────────────────────────────────────────────────────────────── */
+
+typedef struct AmalgameSQLiteRows {
+    int    nrows;
+    int    ncols;
+    int    cap;        /* allocated rows */
+    char** values;     /* nrows * ncols, row-major; NULL = SQL NULL */
+    char** names;      /* ncols column names */
+    char*  last_error;
+} AmalgameSQLiteRows;
+
+static inline AmalgameSQLiteRows* Amalgame_Database_SQLite_Query(
+    AmalgameSQLite* db, code_string sql, AmalgameList* params)
+{
+    AmalgameSQLiteRows* rs = (AmalgameSQLiteRows*) code_alloc(sizeof(AmalgameSQLiteRows));
+    rs->nrows = 0; rs->ncols = 0; rs->cap = 0;
+    rs->values = NULL; rs->names = NULL;
+    rs->last_error = Amalgame_SQLite_strdup_err("");
+    if (!db || !db->handle) {
+        rs->last_error = Amalgame_SQLite_strdup_err("database not open");
+        return rs;
+    }
+    db->last_error = NULL;
+    sqlite3_stmt* stmt = Amalgame_SQLite_prepare_bound(db, sql, params);
+    if (!stmt) {
+        rs->last_error = db->last_error;
+        return rs;
+    }
+    int ncols = sqlite3_column_count(stmt);
+    rs->ncols = ncols;
+    rs->names = (char**) code_alloc((size_t)(ncols > 0 ? ncols : 1) * sizeof(char*));
+    for (int j = 0; j < ncols; j++) {
+        rs->names[j] = Amalgame_SQLite_strdup_err(sqlite3_column_name(stmt, j));
+    }
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        if (rs->nrows == rs->cap) {
+            int ncap = rs->cap ? rs->cap * 2 : 16;
+            char** nv = (char**) code_alloc((size_t) ncap * (size_t)(ncols > 0 ? ncols : 1) * sizeof(char*));
+            if (rs->values) memcpy(nv, rs->values, (size_t) rs->nrows * (size_t) ncols * sizeof(char*));
+            rs->values = nv;
+            rs->cap = ncap;
+        }
+        for (int j = 0; j < ncols; j++) {
+            char* cell = NULL;
+            if (sqlite3_column_type(stmt, j) != SQLITE_NULL) {
+                const unsigned char* t = sqlite3_column_text(stmt, j);
+                int len = sqlite3_column_bytes(stmt, j);
+                cell = (char*) code_alloc((size_t) len + 1);
+                if (t && len > 0) memcpy(cell, t, (size_t) len);
+                cell[len] = '\0';
+            }
+            rs->values[(size_t) rs->nrows * (size_t) ncols + (size_t) j] = cell;
+        }
+        rs->nrows++;
+    }
+    if (rc != SQLITE_DONE) {
+        db->last_error = Amalgame_SQLite_strdup_err(sqlite3_errmsg(db->handle));
+        rs->last_error = db->last_error;
+        rs->nrows = 0;
+    }
+    sqlite3_finalize(stmt);
+    return rs;
+}
+
+static inline i64 Amalgame_Database_SQLite_RowCount(AmalgameSQLiteRows* rs) {
+    return rs ? (i64) rs->nrows : 0;
+}
+
+static inline i64 Amalgame_Database_SQLite_ColumnCount(AmalgameSQLiteRows* rs) {
+    return rs ? (i64) rs->ncols : 0;
+}
+
+static inline code_string Amalgame_Database_SQLite_RowsError(AmalgameSQLiteRows* rs) {
+    if (!rs || !rs->last_error) return "";
+    return rs->last_error;
+}
+
+static inline code_string Amalgame_Database_SQLite_ColumnName(AmalgameSQLiteRows* rs, i64 col) {
+    if (!rs || col < 0 || col >= rs->ncols) {
+        if (rs) rs->last_error = Amalgame_SQLite_strdup_err("column index out of range");
+        return "";
+    }
+    return rs->names[col];
+}
+
+/* Index of the column called `name`, or -1 when there is none. */
+static inline i64 Amalgame_Database_SQLite_ColumnIndex(AmalgameSQLiteRows* rs, code_string name) {
+    if (!rs || !name) return -1;
+    for (int j = 0; j < rs->ncols; j++) {
+        if (strcmp(rs->names[j], name) == 0) return (i64) j;
+    }
+    rs->last_error = Amalgame_SQLite_strdup_err("no such column");
+    return -1;
+}
+
+static inline const char* Amalgame_SQLite_cell(AmalgameSQLiteRows* rs, i64 row, i64 col, int* inRange) {
+    *inRange = 0;
+    if (!rs || row < 0 || row >= rs->nrows || col < 0 || col >= rs->ncols) {
+        if (rs) rs->last_error = Amalgame_SQLite_strdup_err("row or column index out of range");
+        return NULL;
+    }
+    *inRange = 1;
+    return rs->values[(size_t) row * (size_t) rs->ncols + (size_t) col];
+}
+
+static inline code_bool Amalgame_Database_SQLite_IsNull(AmalgameSQLiteRows* rs, i64 row, i64 col) {
+    int ok;
+    const char* v = Amalgame_SQLite_cell(rs, row, col, &ok);
+    return (ok && v == NULL) ? 1 : 0;
+}
+
+/* Text of the cell; "" for NULL (check IsNull to tell them apart). */
+static inline code_string Amalgame_Database_SQLite_GetString(AmalgameSQLiteRows* rs, i64 row, i64 col) {
+    int ok;
+    const char* v = Amalgame_SQLite_cell(rs, row, col, &ok);
+    return v ? (code_string) v : (code_string) "";
+}
+
+static inline i64 Amalgame_Database_SQLite_GetInt(AmalgameSQLiteRows* rs, i64 row, i64 col) {
+    int ok;
+    const char* v = Amalgame_SQLite_cell(rs, row, col, &ok);
+    if (!v) return 0;
+    char* end = NULL;
+    errno = 0;
+    long long x = strtoll(v, &end, 10);
+    if (end == v || *end != '\0' || errno == ERANGE) {
+        rs->last_error = Amalgame_SQLite_strdup_err("cell is not a 64-bit integer");
+        return 0;
+    }
+    return (i64) x;
+}
+
+static inline double Amalgame_Database_SQLite_GetFloat(AmalgameSQLiteRows* rs, i64 row, i64 col) {
+    int ok;
+    const char* v = Amalgame_SQLite_cell(rs, row, col, &ok);
+    if (!v) return 0.0;
+    char* end = NULL;
+    double x = strtod(v, &end);
+    if (end == v || *end != '\0') {
+        rs->last_error = Amalgame_SQLite_strdup_err("cell is not a number");
+        return 0.0;
+    }
+    return x;
+}
+
+/* SQLite has no boolean type: flags are usually stored as 1 / 0.
+ * "true" / "false" and "t" / "f" are accepted too. */
+static inline code_bool Amalgame_Database_SQLite_GetBool(AmalgameSQLiteRows* rs, i64 row, i64 col) {
+    int ok;
+    const char* v = Amalgame_SQLite_cell(rs, row, col, &ok);
+    if (!v) return 0;
+    if (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 || strcmp(v, "t") == 0) return 1;
+    if (strcmp(v, "0") == 0 || strcmp(v, "false") == 0 || strcmp(v, "f") == 0) return 0;
+    rs->last_error = Amalgame_SQLite_strdup_err("cell is not a boolean");
+    return 0;
 }
 
 #endif /* AMALGAME_DATABASE_SQLITE_H */
